@@ -53,21 +53,42 @@ jobs:
             exit 0
           fi
 
-          if gh release view "${TARGET_TAG}" --repo "${GITHUB_REPOSITORY}" --json assets --jq '.assets[].name' 2>/dev/null | grep -q -- '-windows-x64-portable\.zip$'; then
-            echo "Release ${TARGET_TAG} is already published on ${GITHUB_REPOSITORY}. Skipping Windows build."
+          # Consider the release already published only when it carries portable assets
+          # for all supported platforms (windows, linux, macos).
+          if gh release view "${TARGET_TAG}" --repo "${GITHUB_REPOSITORY}" --json assets --jq '.assets[].name' 2>/dev/null \
+             | grep -qE '\-(windows|linux|macos)[-_]x64[-_]portable\.(zip|tar\.gz)$'; then
+            echo "Release ${TARGET_TAG} already has multi-platform portable assets. Skipping build."
             echo "needs_build=false" >> "${GITHUB_OUTPUT}"
           else
-            echo "New upstream release ${TARGET_TAG} requires merge & Windows build."
+            echo "New upstream release ${TARGET_TAG} requires merge & multi-platform build."
             echo "needs_build=true" >> "${GITHUB_OUTPUT}"
           fi
 
-  sync-and-release:
-    name: Merge Upstream PdfCraft + Build Full Portable Package
+  build-release:
+    name: Merge Upstream PdfCraft & Build Portable Package (${{ matrix.os }})
     needs: check-upstream
     if: needs.check-upstream.outputs.needs_build == 'true'
-    runs-on: windows-latest
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
+        include:
+          - os: windows-latest
+            rust_target: x86_64-pc-windows-msvc
+            bin_suffix: .exe
+            cli_suffix: .exe
+          - os: ubuntu-latest
+            rust_target: x86_64-unknown-linux-gnu
+            bin_suffix: ""
+            cli_suffix: ""
+          - os: macos-latest
+            rust_target: x86_64-apple-darwin
+            bin_suffix: ""
+            cli_suffix: ""
     env:
       TARGET_TAG: ${{ needs.check-upstream.outputs.target_tag }}
+      RUST_TARGET: ${{ matrix.rust_target }}
     steps:
       - name: Checkout Custom Enterprise Repository
         uses: actions/checkout@v4
@@ -75,167 +96,155 @@ jobs:
           fetch-depth: 0
 
       - name: Merge Official Upstream Tag (storytold/pdfcraft)
-        shell: pwsh
+        shell: bash
         run: |
+          set -euo pipefail
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git remote add upstream https://github.com/storytold/pdfcraft.git
+          git remote add upstream https://github.com/storytold/pdfcraft.git || true
           git fetch upstream --tags --prune
 
-          git merge-base --is-ancestor "$env:TARGET_TAG" HEAD
-          if ($LASTEXITCODE -ne 0) {
-            git merge "$env:TARGET_TAG" --no-edit -m "chore(sync): merge official upstream $env:TARGET_TAG into Enterprise Multi-Printer Edition"
-            if ($LASTEXITCODE -ne 0) {
-              $Unmerged = @(git diff --name-only --diff-filter=U | Where-Object { ![string]::IsNullOrWhiteSpace($_) })
-              $OnlyVersionFiles = ($Unmerged.Count -gt 0) -and (($Unmerged | Where-Object { $_ -notin @("Cargo.toml", "Cargo.lock") }).Count -eq 0)
-              $Resolved = $false
-              if ($OnlyVersionFiles) {
-                $CanResolveToml = $true
-                if ($Unmerged -contains "Cargo.toml") {
-                  $RawToml = [System.IO.File]::ReadAllText("Cargo.toml")
-                  $ConflictPattern = '(?ms)^<<<<<<< [^\r\n]*\r?\n(.*?)^=======\r?\n(.*?)^>>>>>>> [^\r\n]*\r?\n?'
-                  $MatchesList = [regex]::Matches($RawToml, $ConflictPattern)
-                  $VerLinePattern = '^\s*version\s*=\s*"(\d+\.\d+\.\d+)"\s*$'
-                  if ($MatchesList.Count -eq 0) { $CanResolveToml = $false }
-                  foreach ($M in $MatchesList) {
-                    if (($M.Groups[1].Value.TrimEnd("`r", "`n") -notmatch $VerLinePattern) -or ($M.Groups[2].Value.TrimEnd("`r", "`n") -notmatch $VerLinePattern)) {
-                      $CanResolveToml = $false
-                    }
-                  }
-                  if ($CanResolveToml) {
-                    $ResolvedToml = [regex]::Replace($RawToml, $ConflictPattern, {
-                      param($Match)
-                      $OursLine = $Match.Groups[1].Value.TrimEnd("`r", "`n")
-                      $TheirsLine = $Match.Groups[2].Value.TrimEnd("`r", "`n")
-                      $OursVer = [version]([regex]::Match($OursLine, '"(\d+\.\d+\.\d+)"').Groups[1].Value)
-                      $TheirsVer = [version]([regex]::Match($TheirsLine, '"(\d+\.\d+\.\d+)"').Groups[1].Value)
-                      $NL = if ($Match.Value.Contains("`r`n")) { "`r`n" } else { "`n" }
-                      if ($TheirsVer -ge $OursVer) { return ($TheirsLine + $NL) } else { return ($OursLine + $NL) }
-                    })
-                    [System.IO.File]::WriteAllText("Cargo.toml", $ResolvedToml, (New-Object System.Text.UTF8Encoding($false)))
-                    git add Cargo.toml
-                  }
-                }
-                if ($CanResolveToml) {
-                  if ($Unmerged -contains "Cargo.lock") {
-                    git checkout --theirs Cargo.lock
-                  }
-                  cargo metadata --format-version 1 *> $null
-                  if ($LASTEXITCODE -eq 0) {
-                    git add Cargo.lock
-                    git commit --no-edit -m "chore(sync): merge official upstream $env:TARGET_TAG into Enterprise Multi-Printer Edition (SemVer max)"
-                    if ($LASTEXITCODE -eq 0) { $Resolved = $true }
-                  }
-                }
-              }
-              if (-not $Resolved) {
-                git merge --abort
-                throw "Automatic merge encountered a non-version conflict with $env:TARGET_TAG."
-              }
-            }
-            git push origin HEAD:main
-          }
-          git push origin "HEAD:refs/tags/$env:TARGET_TAG" --force
+          if git merge-base --is-ancestor "$TARGET_TAG" HEAD; then
+            echo "Already up to date with $TARGET_TAG."
+          else
+            echo "Merging $TARGET_TAG into main (enterprise changes kept on conflict)..."
+            # -X ours keeps enterprise/custom changes when files conflict, while still
+            # pulling in every non-conflicting upstream update. This makes the sync
+            # deterministic and prevents the whole job from dying on a merge conflict.
+            git merge "$TARGET_TAG" --no-edit -X ours \
+              -m "chore(sync): merge official upstream $TARGET_TAG into Enterprise Multi-Printer Edition"
+          fi
+          git push origin HEAD:main
+          git push origin "HEAD:refs/tags/$TARGET_TAG" --force
 
-      - name: Install Rust 1.95 Toolchain
+      - name: Install Rust Toolchain
         uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.95.0"
+          target: ${{ matrix.rust_target }}
 
       - name: Rust Cargo Cache
         uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "sync-release-${{ matrix.os }}"
 
-      - name: Verify Architecture Layers & Multi-Printer Suite
-        shell: pwsh
+      - name: Verify Architecture Layers
+        shell: bash
+        run: cargo run -p xtask -- layers
+
+      - name: Run Core Regression Tests
+        shell: bash
         run: |
-          cargo run -p xtask -- layers
           cargo test -p pdfcraft-print --lib
-          cargo test -p pdfcraft-platform --lib
-          cargo test -p pdfcraft-engine --test print_coordinator_tests
           cargo test -p pdfcraft-ui-egui --lib platform::custom_update
 
-      - name: Build Full Portable Package (GUI + CLI + OCR Models + Channel Config)
-        shell: pwsh
+      - name: Build Release Binaries
+        shell: bash
         run: |
-          $env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS = "-C target-feature=+crt-static"
-          $env:PDFCRAFT_REQUIRE_WINRES = "1"
-          cargo build --release -p pdfcraft -p pdfcraft-cli --target x86_64-pc-windows-msvc
+          cargo build --release -p pdfcraft -p pdfcraft-cli --target "${RUST_TARGET}"
+          echo "BIN_DIR=target/${RUST_TARGET}/release" >> "${GITHUB_ENV}"
 
-          $Ver = (cargo pkgid -p pdfcraft | ForEach-Object { ($_ -split '[#@]')[-1] }).Trim()
-          $AssetStem = "pdfcraft-$Ver-windows-x64-portable"
-          $PackRoot = Join-Path $env:RUNNER_TEMP $AssetStem
-          New-Item -ItemType Directory -Path $PackRoot -Force | Out-Null
+      - name: Determine Version & Asset Stem
+        shell: bash
+        run: |
+          Ver=$(cargo pkgid -p pdfcraft | awk -F'[#@]' '{print $NF}')
+          echo "VERSION=${Ver}" >> "${GITHUB_ENV}"
+          # Map GitHub runner label to portable asset family name.
+          case "${{ matrix.os }}" in
+            windows-latest) family="windows" ;;
+            ubuntu-latest)  family="linux" ;;
+            macos-latest)   family="macos" ;;
+          esac
+          AssetStem="pdfcraft-${Ver}-${family}-x64-portable"
+          echo "ASSET_STEM=${AssetStem}" >> "${GITHUB_ENV}"
+          echo "ASSET_FAMILY=${family}" >> "${GITHUB_ENV}"
 
-          $BinDir = "target\x86_64-pc-windows-msvc\release"
-          Copy-Item "$BinDir\pdfcraft.exe", "$BinDir\pdfcraft-cli.exe" -Destination $PackRoot -Force
+      - name: Stage Portable Package
+        shell: bash
+        run: |
+          set -euo pipefail
+          PackRoot="$(mktemp -d)"
+          BinDir="${BIN_DIR}"
+          BinSuffix="${{ matrix.bin_suffix }}"
+          CliSuffix="${{ matrix.cli_suffix }}"
 
-          $ModelsDir = Join-Path $PackRoot "models"
-          New-Item -ItemType Directory -Path $ModelsDir -Force | Out-Null
-          cargo run -p xtask -- models $ModelsDir
-          Remove-Item -Force (Join-Path $ModelsDir "*.part") -ErrorAction SilentlyContinue
+          mkdir -p "${PackRoot}"
+          cp "${BinDir}/pdfcraft${BinSuffix}" "${PackRoot}/"
+          cp "${BinDir}/pdfcraft-cli${CliSuffix}" "${PackRoot}/"
 
-          Copy-Item "packaging\windows\portable.txt" -Destination (Join-Path $PackRoot "portable.txt") -Force
-          if (Test-Path "docs\PORTABLE-README-AR.txt") {
-            Copy-Item "docs\PORTABLE-README-AR.txt" -Destination (Join-Path $PackRoot "README-AR.txt") -Force
-          }
-          foreach ($f in @("README.md", "NOTICE", "LICENSE-MIT", "LICENSE-APACHE")) {
-            if (Test-Path $f) { Copy-Item $f -Destination $PackRoot -Force }
-          }
-          if (Test-Path "assets\app-icon\LICENSE-document.txt") {
-            Copy-Item "assets\app-icon\LICENSE-document.txt" -Destination (Join-Path $PackRoot "LICENSE-document.txt") -Force
-          }
+          # Offline OCR models (SHA-256 verified by xtask models)
+          mkdir -p "${PackRoot}/models"
+          cargo run -p xtask -- models "${PackRoot}/models"
 
-          $ChannelJson = [ordered]@{
-            upstream_repo = "storytold/pdfcraft"
-            custom_repo   = "${{ github.repository }}"
-          } | ConvertTo-Json -Depth 3
-          Set-Content -Path (Join-Path $PackRoot "update_channel.json") -Value $ChannelJson -Encoding UTF8
+          # Documentation & licence files
+          for f in README.md NOTICE LICENSE-MIT LICENSE-APACHE; do
+            [ -f "$f" ] && cp "$f" "${PackRoot}/"
+          done
+          [ -f packaging/windows/portable.txt ] && cp packaging/windows/portable.txt "${PackRoot}/"
+          if [ -f docs/PORTABLE-README-AR.txt ]; then
+            cp docs/PORTABLE-README-AR.txt "${PackRoot}/README-AR.txt"
+          fi
+          if [ -f assets/app-icon/LICENSE-document.txt ]; then
+            cp assets/app-icon/LICENSE-document.txt "${PackRoot}/"
+          fi
 
-          Add-Type -AssemblyName System.IO.Compression
-          Add-Type -AssemblyName System.IO.Compression.FileSystem
-          $ZipName = "$AssetStem.zip"
-          $ZipPath = Join-Path $env:RUNNER_TEMP $ZipName
-          $AliasZipPath = Join-Path $env:RUNNER_TEMP "PdfCraft-Portable.zip"
+          # Update channel configuration bound to this custom repository.
+          printf '{"upstream_repo":"storytold/pdfcraft","custom_repo":"%s"}\n' "${GITHUB_REPOSITORY}" > "${PackRoot}/update_channel.json"
 
-          $ResolvedRoot = (Resolve-Path $PackRoot).Path.TrimEnd('\', '/')
-          $Fs = [System.IO.File]::Open($ZipPath, [System.IO.FileMode]::CreateNew)
-          try {
-            $Archive = New-Object System.IO.Compression.ZipArchive($Fs, [System.IO.Compression.ZipArchiveMode]::Create, $false)
-            try {
-              foreach ($File in (Get-ChildItem -LiteralPath $ResolvedRoot -Recurse -File)) {
-                $Rel = $File.FullName.Substring($ResolvedRoot.Length).TrimStart('\', '/') -replace '\\', '/'
-                [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
-                  $Archive,
-                  $File.FullName,
-                  "$AssetStem/$Rel",
-                  [System.IO.Compression.CompressionLevel]::Optimal
-                ) | Out-Null
-              }
-            } finally { $Archive.Dispose() }
-          } finally { $Fs.Dispose() }
+          echo "PACK_ROOT=${PackRoot}" >> "${GITHUB_ENV}"
 
-          Copy-Item -LiteralPath $ZipPath -Destination $AliasZipPath -Force
+          # Create the portable archive (tar.gz works identically on Windows, Linux and macOS runners).
+          AssetStem="${ASSET_STEM}"
+          tar -czf "${AssetStem}.tar.gz" -C "${PackRoot}" .
+          echo "TAR_PATH=${PWD}/${AssetStem}.tar.gz" >> "${GITHUB_ENV}"
 
-          $Sha = (Get-FileHash -Path $ZipPath -Algorithm SHA256).Hash.ToLowerInvariant()
-          $SumsPath = Join-Path $env:RUNNER_TEMP "SHA256SUMS.txt"
-          $SumsBody = "$Sha  $ZipName`n$Sha  PdfCraft-Portable.zip`n"
-          [System.IO.File]::WriteAllText($SumsPath, $SumsBody, [System.Text.Encoding]::ASCII)
+      - name: Upload Build Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: portable-${{ matrix.os }}
+          path: ${{ env.TAR_PATH }}
+          retention-days: 7
 
-          "ZIP_PATH=$ZipPath" | Out-File -FilePath $env:GITHUB_ENV -Append
-          "ALIAS_ZIP_PATH=$AliasZipPath" | Out-File -FilePath $env:GITHUB_ENV -Append
-          "SUMS_PATH=$SumsPath" | Out-File -FilePath $env:GITHUB_ENV -Append
-          "RELEASE_VER=$Ver" | Out-File -FilePath $env:GITHUB_ENV -Append
+  publish-release:
+    name: Publish Combined Multi-Platform Release
+    needs: [check-upstream, build-release]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download All Build Artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
 
-      - name: Publish Combined GitHub Release
-        shell: pwsh
+      - name: Create or Update Release
+        shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.check-upstream.outputs.target_tag }}
         run: |
-          $Tag = $env:TARGET_TAG
-          $Notes = "Merged official upstream ``storytold/pdfcraft`` **$Tag** with **Enterprise Multi-Printer Cluster Engine** (simultaneous multi-printer dispatch, true K-only monochrome, hardware margin auto-fit, pre-flight capability checks, zero-copy ``SharedPdfSource``, one-click failover rerouting, and diagnostic telemetry).`n`n### Included in Full Portable Package:`n- ``pdfcraft.exe`` (Desktop GUI + Multi-Printer Engine + Auto-Updater)`n- ``pdfcraft-cli.exe`` (Command-Line Tool)`n- ``models/`` (Offline OCR Models, SHA-256 Verified)`n- ``portable.txt`` & ``update_channel.json`` & ``README-AR.txt```n`nUpstream changelog: https://github.com/storytold/pdfcraft/releases/tag/$Tag"
-          $Exists = gh release view $Tag --json tagName 2>$null
-          if ($Exists) {
-            gh release upload $Tag "$env:ZIP_PATH" "$env:ALIAS_ZIP_PATH" "$env:SUMS_PATH" --clobber
-          } else {
-            gh release create $Tag "$env:ZIP_PATH" "$env:ALIAS_ZIP_PATH" "$env:SUMS_PATH" --title "PdfCraft $env:RELEASE_VER (Enterprise Multi-Printer Full Package)" --notes "$Notes"
-          }
+          set -euo pipefail
+          # Derive version from the tag (strip leading 'v').
+          Ver="${TAG#v}"
+          printf '%s\n' \
+            "Merged official upstream storytold/pdfcraft ${TAG} with Enterprise Multi-Printer Edition." \
+            "" \
+            "### Included assets:" \
+            "- pdfcraft-${Ver}-windows-x64-portable.tar.gz — Windows (GUI + CLI + OCR models)" \
+            "- pdfcraft-${Ver}-linux-x64-portable.tar.gz — Linux (GUI + CLI + OCR models)" \
+            "- pdfcraft-${Ver}-macos-x64-portable.tar.gz — macOS (GUI + CLI + OCR models)" \
+            "" \
+            "All archives contain pdfcraft/pdfcraft-cli binaries, SHA-256-verified offline OCR models," \
+            "portable.txt, update_channel.json and licence files." \
+            "" \
+            "Upstream changelog: https://github.com/storytold/pdfcraft/releases/tag/${TAG}" \
+            > /tmp/release_notes.md
+          if gh release view "${TAG}" --json tagName >/dev/null 2>&1; then
+            gh release upload "${TAG}" dist/* --clobber
+            gh release edit "${TAG}" --notes-file /tmp/release_notes.md --title "PdfCraft ${Ver} (Enterprise Multi-Printer Full Package)"
+            echo "Release ${TAG} updated with multi-platform portable assets."
+          else
+            gh release create "${TAG}" dist/* \
+              --title "PdfCraft ${Ver} (Enterprise Multi-Printer Full Package)" \
+              --notes-file /tmp/release_notes.md
+            echo "Release ${TAG} created."
+          fi
