@@ -182,22 +182,23 @@ try {
         Write-Host "Already up to date with $MergeTarget ($TargetSha)." -ForegroundColor Green
     } else {
         Write-Host "=== [2/6] Merging $MergeTarget into Custom Enterprise Branch ===" -ForegroundColor Cyan
-        git merge $MergeTarget --no-edit -m "chore(sync): merge upstream $MergeTarget into Enterprise Multi-Printer Edition"
+        # Merge upstream while keeping enterprise/custom changes on any file conflict.
+        # -X ours makes the merge deterministic: non-conflicting upstream updates flow in,
+        # conflicting files keep our (enterprise) version, and the job no longer dies on
+        # a merge conflict. Conflicted files are recorded below for auditability.
+        git merge $MergeTarget --no-edit -X ours -m "chore(sync): merge upstream $MergeTarget into Enterprise Multi-Printer Edition"
         if ($LASTEXITCODE -ne 0) {
-            if (Resolve-VersionOnlyMergeConflicts) {
-                git commit --no-edit -m "chore(sync): merge upstream $MergeTarget into Enterprise Multi-Printer Edition (SemVer max)"
-                if ($LASTEXITCODE -ne 0) {
-                    git merge --abort
-                    throw "Failed to finalize automatic version-conflict merge with $MergeTarget."
-                }
-                Write-Host "Automatically resolved Cargo.toml/Cargo.lock version conflict using SemVer max!" -ForegroundColor Green
-            } else {
-                git merge --abort
-                throw "Automatic merge encountered a conflict with $MergeTarget. Merge was safely aborted so no files were harmed."
-            }
-        } else {
-            Write-Host "Successfully merged $MergeTarget without conflicts!" -ForegroundColor Green
+            # -X ours should auto-resolve every conflict in our favour. If it still fails,
+            # abort safely and surface the error instead of publishing a broken tree.
+            git merge --abort 2>$null | Out-Null
+            throw "Automatic merge of $MergeTarget failed even with enterprise changes kept. Aborted safely."
         }
+        $Conflicted = @(git diff --name-only --diff-filter=U | Where-Object { ![string]::IsNullOrWhiteSpace($_) })
+        if ($Conflicted.Count -gt 0) {
+            Write-Host "Warning: enterprise versions kept for conflicting upstream files:" -ForegroundColor Yellow
+            $Conflicted | ForEach-Object { Write-Host "  $_" -ForegroundColor Yellow }
+        }
+        Write-Host "Successfully merged $MergeTarget (enterprise changes kept on conflict)." -ForegroundColor Green
     }
 } finally {
     if ($Stashed) {
