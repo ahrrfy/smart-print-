@@ -20,7 +20,7 @@ concurrency:
 jobs:
   lint:
     # Intentionally tracked at @main (not SHA-pinned) so org-wide CI improvements, security fixes, and build optimizations propagate without PR churn across all craftapp repos.
-    uses: storytold/craft-common-actions/.github/workflows/packaging-lint.yml@main
+    uses: storytold/craft-common-actions/.github/workflows/packaging-lint.yml@688d0c0f8ae032ae1802838d3ab9e355606d7db9 # main
 
   windows-install-policy:
     timeout-minutes: 10

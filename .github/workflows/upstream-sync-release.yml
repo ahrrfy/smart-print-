@@ -91,7 +91,7 @@ jobs:
       RUST_TARGET: ${{ matrix.rust_target }}
     steps:
       - name: Checkout Custom Enterprise Repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
 
@@ -118,13 +118,13 @@ jobs:
           git push origin "HEAD:refs/tags/$TARGET_TAG" --force
 
       - name: Install Rust Toolchain
-        uses: dtolnay/rust-toolchain@master
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: "1.95.0"
           target: ${{ matrix.rust_target }}
 
       - name: Rust Cargo Cache
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           shared-key: "sync-release-${{ matrix.os }}"
 
@@ -199,7 +199,7 @@ jobs:
           echo "TAR_PATH=${PWD}/${AssetStem}.tar.gz" >> "${GITHUB_ENV}"
 
       - name: Upload Build Artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: portable-${{ matrix.os }}
           path: ${{ env.TAR_PATH }}
@@ -211,7 +211,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Download All Build Artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: dist
           merge-multiple: true

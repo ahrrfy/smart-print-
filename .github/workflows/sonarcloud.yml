@@ -17,5 +17,5 @@ concurrency:
 jobs:
   sonarcloud:
     # Tracked at @main so org-wide CI improvements propagate without PR churn.
-    uses: storytold/craft-common-actions/.github/workflows/sonarcloud.yml@main
+    uses: storytold/craft-common-actions/.github/workflows/sonarcloud.yml@688d0c0f8ae032ae1802838d3ab9e355606d7db9 # main
     secrets: inherit
